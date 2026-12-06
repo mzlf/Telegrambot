@@ -3,3 +3,4 @@ aiohttp
 pytz
 redis
 python-dotenv
+dtek-blackout-client[browser]
