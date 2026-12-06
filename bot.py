@@ -1,5 +1,5 @@
 """
-DTEK Kyiv-region outage bot - Reliable JSON mirror version.
+DTEK Kyiv-region outage bot - dtek-blackout-client version.
 """
 import asyncio
 import html
@@ -8,7 +8,6 @@ import os
 import time
 from datetime import datetime, timedelta
 
-import aiohttp
 import pytz
 import redis
 from aiohttp import web
@@ -16,6 +15,11 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
+
+# New import for the DTEK client
+from dtek_client import DtekClient
+from dtek_client.browser_auth import get_cleared_cookies
+from curl_cffi.requests import AsyncSession
 
 load_dotenv()
 
@@ -28,7 +32,10 @@ REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")
 
 GROUP = os.getenv("GROUP", "GPV4.1")
 
-DATA_URL = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json"
+# REQUIRED: Set these in your .env file for your specific address
+CITY = os.getenv("CITY")
+STREET = os.getenv("STREET")
+HOUSE = os.getenv("HOUSE")
 
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 300))
 CACHE_TTL = 90
@@ -79,36 +86,22 @@ async def rcall(fn, *args, **kwargs):
     return await asyncio.to_thread(fn, *args, **kwargs)
 
 
-# ============================= PARSING =============================
-def day_to_slots(day: dict) -> list:
-    """48 slots per day (30 min each)."""
-    slots = []
-    for h in range(1, 25):
-        v = day.get(str(h), "yes")
-        # "first"  = off 1st half-hour only
-        # "second" = off 2nd half-hour only
-        # "no"     = off whole hour
-        slots.append("🔴" if v in ("no", "first") else "🟢")
-        slots.append("🔴" if v in ("no", "second") else "🟢")
-    return slots
+# ============================= PARSING HELPERS =============================
+def slots_to_text(slots: list, hour_offset: int = 0) -> str:
+    """Your existing rendering function - unchanged."""
+    def fmt(i):
+        slot_index = (i + hour_offset * 2) % 48
+        m = slot_index * 30
+        return f"{(m // 60) % 24:02d}:{m % 60:02d}"
 
-
-def parse_schedules_from_fact(fact: dict) -> dict:
-    result = {}
-    data_block = fact.get("data") or {}
-    for ts, groups in data_block.items():
-        day = groups.get(GROUP)
-        if not day:
-            if not result:
-                logging.debug("Available groups in first timestamp: %s", list(groups.keys())[:5])
-            continue
-        slots = day_to_slots(day)
-        result[int(ts)] = {
-            "date": datetime.fromtimestamp(int(ts), TZ).date(),
-            "slots": slots,
-            "sig": "".join(slots),
-        }
-    return dict(sorted(result.items()))
+    lines, start = [], 0
+    for i in range(1, 49):
+        if i == 48 or slots[i] != slots[start]:
+            if slots[start] == "🔴":
+                end = fmt(48) if i == 48 else fmt(i)
+                lines.append(f"🔴{fmt(start)} — {end}🔴")
+            start = i
+    return "\n".join(lines) or "🟢 Отключений нет"
 
 
 def day_title(d, now) -> str:
@@ -117,18 +110,110 @@ def day_title(d, now) -> str:
     return f"{label} {d.strftime('%d.%m.%Y')}"
 
 
-# ============================= FETCHING & CACHE =============================
-async def fetch_fact_from_mirror() -> dict:
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; OutageBot/1.0)"}
-    async with aiohttp.ClientSession() as session:
-        async with session.get(DATA_URL, timeout=20, headers=headers) as resp:
-            logging.info("Mirror HTTP status: %s", resp.status)
-            resp.raise_for_status()
-            data = await resp.json(content_type=None)
-            fact = data.get("fact")
-            if not fact or "data" not in fact:
-                raise RuntimeError("Invalid 'fact' structure in mirror JSON.")
-            return fact
+# ============================= FETCHING (NEW LIBRARY) =============================
+def _convert_slot_map_to_list(slot_map: dict) -> list:
+    """
+    Converts the library's {time_string: SlotStatus} dict to a 48-item
+    list of 🔴/🟢 emojis, sorted by time.
+
+    The library returns keys like '00:00', '00:30', ..., '23:30'.
+    We sort them and map each SlotStatus to an emoji.
+    A slot is considered OFF (🔴) if it is not a plain YES.
+    """
+    if not slot_map:
+        return ["🟢"] * 48
+
+    # Sort the time keys chronologically
+    sorted_times = sorted(slot_map.keys())
+    slots = []
+    for time_str in sorted_times:
+        status = slot_map[time_str]
+        # SlotStatus is an enum. The exact member for "power on" is YES.
+        # Everything else (NO, FIRST, SECOND, MAYBE, etc.) means some outage.
+        slots.append("🟢" if status.name == "YES" else "🔴")
+
+    # Ensure we always have exactly 48 slots (pad with 🟢 if needed)
+    while len(slots) < 48:
+        slots.append("🟢")
+    return slots[:48]
+
+
+async def fetch_schedules_from_dtek() -> dict:
+    """
+    Fetches today's and tomorrow's schedule using dtek-blackout-client.
+    Returns a dict in the same shape your rendering functions expect.
+    """
+    if not all([CITY, STREET, HOUSE]):
+        raise RuntimeError("CITY, STREET, and HOUSE must be set in your .env file.")
+
+    base_url = "https://www.dtek-krem.com.ua"
+    schedule_url = f"{base_url}/ua/shutdowns"
+
+    # 1. Get WAF-cleared cookies and CSRF token via a real browser
+    cookies, csrf_token = await get_cleared_cookies(schedule_url)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": "uk,en;q=0.9",
+        "Origin": base_url,
+        "Referer": schedule_url,
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    }
+    if csrf_token:
+        headers["X-CSRF-Token"] = csrf_token
+
+    # 2. Create a curl_cffi session that impersonates Chrome
+    session = AsyncSession(
+        timeout=15.0,
+        headers=headers,
+        cookies=cookies,
+        impersonate="chrome120",
+    )
+
+    # 3. Use the library with the pre-authenticated session
+    async with DtekClient(
+        "krem", ajax_url=f"{base_url}/ua/ajax", session=session
+    ) as client:
+        # Fetch the full response once to avoid duplicate requests
+        response = await client.get_home_num(CITY, STREET)
+
+        # Get today's and tomorrow's confirmed schedules
+        today_map = await client.get_today_schedule(
+            CITY, STREET, HOUSE, response=response
+        )
+        tomorrow_map = await client.get_tomorrow_schedule(
+            CITY, STREET, HOUSE, response=response
+        )
+
+    today_date = now_kyiv().date()
+    tomorrow_date = today_date + timedelta(days=1)
+
+    schedules = {}
+
+    if today_map:
+        slots = _convert_slot_map_to_list(today_map)
+        ts = int(datetime.combine(today_date, datetime.min.time(), tzinfo=TZ).timestamp())
+        schedules[ts] = {
+            "date": today_date,
+            "slots": slots,
+            "sig": "".join(slots),
+        }
+
+    if tomorrow_map:
+        slots = _convert_slot_map_to_list(tomorrow_map)
+        ts = int(datetime.combine(tomorrow_date, datetime.min.time(), tzinfo=TZ).timestamp())
+        schedules[ts] = {
+            "date": tomorrow_date,
+            "slots": slots,
+            "sig": "".join(slots),
+        }
+
+    if not schedules:
+        raise RuntimeError("No schedule data returned for the configured address.")
+
+    return dict(sorted(schedules.items()))
 
 
 async def get_snapshot(force=False):
@@ -137,24 +222,20 @@ async def get_snapshot(force=False):
             return _cache["snap"]
 
         try:
-            fact = await fetch_fact_from_mirror()
-            schedules = parse_schedules_from_fact(fact)
-
-            if not schedules:
-                raise RuntimeError(f"Group {GROUP} not found in mirror data. Check your GROUP env variable.")
+            schedules = await fetch_schedules_from_dtek()
 
             snap = {
                 "schedules": schedules,
-                "updated": fact.get("updateFact", "---"),
+                "updated": now_kyiv().strftime("%d.%m.%Y %H:%M"),
                 "attention": DEFAULT_ATTENTION,
             }
             _cache["ts"] = time.monotonic()
             _cache["snap"] = snap
-            logging.info("✅ Snapshot updated. Group %s has %d days of data.", GROUP, len(schedules))
+            logging.info("✅ Snapshot updated. %d days of data.", len(schedules))
             return snap
         except Exception as e:
             if _cache["snap"]:
-                logging.warning("⚠️ Mirror fetch failed, using cached snapshot: %s", e)
+                logging.warning("⚠️ Fetch failed, using cached snapshot: %s", e)
                 return _cache["snap"]
             raise e
 
@@ -172,22 +253,6 @@ def format_time(h, m):
     if m == 0:
         return f"{h}ч"
     return f"{h}ч {m} мин"
-
-
-def slots_to_text(slots: list, hour_offset: int = 0) -> str:
-    def fmt(i):
-        slot_index = (i + hour_offset * 2) % 48
-        m = slot_index * 30
-        return f"{(m // 60) % 24:02d}:{m % 60:02d}"
-
-    lines, start = [], 0
-    for i in range(1, 49):
-        if i == 48 or slots[i] != slots[start]:
-            if slots[start] == "🔴":
-                end = fmt(48) if i == 48 else fmt(i)
-                lines.append(f"🔴{fmt(start)} — {end}🔴")
-            start = i
-    return "\n".join(lines) or "🟢 Отключений нет"
 
 
 def calculate_time_left(schedules: dict) -> str:
