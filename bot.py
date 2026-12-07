@@ -16,10 +16,8 @@ from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
 
-# New import for the DTEK client
+# DTEK client - handles CSRF/session automatically
 from dtek_client import DtekClient
-from dtek_client.browser_auth import get_cleared_cookies
-from curl_cffi.requests import AsyncSession
 
 load_dotenv()
 
@@ -110,7 +108,7 @@ def day_title(d, now) -> str:
     return f"{label} {d.strftime('%d.%m.%Y')}"
 
 
-# ============================= FETCHING (NEW LIBRARY) =============================
+# ============================= FETCHING =============================
 def _convert_slot_map_to_list(slot_map: dict) -> list:
     """
     Converts the library's {time_string: SlotStatus} dict to a 48-item
@@ -123,16 +121,14 @@ def _convert_slot_map_to_list(slot_map: dict) -> list:
     if not slot_map:
         return ["🟢"] * 48
 
-    # Sort the time keys chronologically
     sorted_times = sorted(slot_map.keys())
     slots = []
     for time_str in sorted_times:
         status = slot_map[time_str]
-        # SlotStatus is an enum. The exact member for "power on" is YES.
-        # Everything else (NO, FIRST, SECOND, MAYBE, etc.) means some outage.
+        # SlotStatus enum: YES = power on; anything else = outage
         slots.append("🟢" if status.name == "YES" else "🔴")
 
-    # Ensure we always have exactly 48 slots (pad with 🟢 if needed)
+    # Ensure we always have exactly 48 slots
     while len(slots) < 48:
         slots.append("🟢")
     return slots[:48]
@@ -141,41 +137,14 @@ def _convert_slot_map_to_list(slot_map: dict) -> list:
 async def fetch_schedules_from_dtek() -> dict:
     """
     Fetches today's and tomorrow's schedule using dtek-blackout-client.
+    The library handles CSRF tokens and session management automatically.
     Returns a dict in the same shape your rendering functions expect.
     """
     if not all([CITY, STREET, HOUSE]):
         raise RuntimeError("CITY, STREET, and HOUSE must be set in your .env file.")
 
-    base_url = "https://www.dtek-krem.com.ua"
-    schedule_url = f"{base_url}/ua/shutdowns"
-
-    # 1. Get WAF-cleared cookies and CSRF token via a real browser
-    cookies, csrf_token = await get_cleared_cookies(schedule_url)
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Language": "uk,en;q=0.9",
-        "Origin": base_url,
-        "Referer": schedule_url,
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    }
-    if csrf_token:
-        headers["X-CSRF-Token"] = csrf_token
-
-    # 2. Create a curl_cffi session that impersonates Chrome
-    session = AsyncSession(
-        timeout=15.0,
-        headers=headers,
-        cookies=cookies,
-        impersonate="chrome120",
-    )
-
-    # 3. Use the library with the pre-authenticated session
-    async with DtekClient(
-        "krem", ajax_url=f"{base_url}/ua/ajax", session=session
-    ) as client:
+    # Library manages CSRF and session internally (aiohttp-based)
+    async with DtekClient("krem") as client:
         # Fetch the full response once to avoid duplicate requests
         response = await client.get_home_num(CITY, STREET)
 
@@ -400,7 +369,7 @@ async def manual(m: types.Message):
     if not snap:
         try:
             snap = await get_snapshot()
-        except Exception as e:
+        except Exception:
             logging.exception("Manual schedule fetch failed for user %s", m.from_user.id)
             await m.answer("❌ <b>Ошибка:</b> график временно недоступен. Проверьте логи.", parse_mode="HTML")
             return
