@@ -1,14 +1,12 @@
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Update package lists first
+# Install system dependencies required by Playwright/Chromium
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     gnupg \
-    # Correct package name is libxrandr2 (not librandr2)
     libxrandr2 \
-    # Playwright's install-deps will handle the rest, but we include the core ones for clarity
     libnss3 \
     libnspr4 \
     libatk1.0-0 \
@@ -29,8 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Use Playwright's built-in command to install Chromium and any missing system dependencies
-# This is more robust than manually listing every library
+# Install Chromium for Playwright (optional fallback)
 RUN playwright install chromium && playwright install-deps chromium
 
 COPY . .
