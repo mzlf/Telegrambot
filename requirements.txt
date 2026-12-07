@@ -1,6 +1,18 @@
-aiogram
-aiohttp
-pytz
-redis
-python-dotenv
-dtek-blackout-client[browser]
+aiogram==3.20.0.post0
+aiohttp==3.11.18
+pytz==2025.2
+redis==5.2.1
+python-dotenv==1.1.0
+
+# Pin the DTEK client to a version that includes the 'browser' extra
+dtek-blackout-client[browser]==0.2.1
+
+# Pin Playwright and its related dependencies to prevent backtracking
+playwright==1.58.0
+curl-cffi==0.14.0
+pydantic==2.12.5
+
+# Pin the most contested transitive dependencies of aiohttp
+frozenlist==1.7.0
+multidict==6.5.0
+propcache==0.3.2
