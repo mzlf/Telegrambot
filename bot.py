@@ -1,5 +1,5 @@
 """
-DTEK Kyiv-region outage bot - Playwright HTML parsing version.
+DTEK Kyiv-region outage bot - Playwright network interception version.
 """
 import asyncio
 import html
@@ -48,7 +48,7 @@ if env_offsets:
 else:
     OFFSET_USERS = {
         1437149670: 1,
-        6072460838: -3
+        6072460838: -3,
     }
 
 bot = Bot(token=TOKEN)
@@ -67,7 +67,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 fetch_lock = asyncio.Lock()
 _cache = {"ts": 0.0, "snap": None}
 
-# Playwright browser instance (reused across requests)
+# Playwright state
 playwright = None
 browser = None
 
@@ -86,27 +86,27 @@ async def rcall(fn, *args, **kwargs):
 
 # ============================= PARSING HELPERS =============================
 def day_to_slots(day: dict) -> list:
-    """48 slots per day (30 min each)."""
+    """Convert a day's schedule dict to a list of 48 emoji slots (30 min each)."""
     slots = []
     for h in range(1, 25):
         v = day.get(str(h), "yes")
-        # "first"  = off 1st half-hour only
-        # "second" = off 2nd half-hour only
-        # "no"     = off whole hour
         slots.append("🔴" if v in ("no", "first") else "🟢")
         slots.append("🔴" if v in ("no", "second") else "🟢")
     return slots
 
 
 def parse_schedules_from_fact(fact: dict) -> dict:
-    """Parses the 'fact' object to extract schedules for the configured GROUP."""
+    """Extract schedules for the configured GROUP from the fact object."""
     result = {}
     data_block = fact.get("data") or {}
     for ts, groups in data_block.items():
         day = groups.get(GROUP)
         if not day:
             if not result:
-                logging.debug("Available groups in first timestamp: %s", list(groups.keys())[:5])
+                logging.debug(
+                    "Available groups in first timestamp: %s",
+                    list(groups.keys())[:10],
+                )
             continue
         slots = day_to_slots(day)
         result[int(ts)] = {
@@ -123,9 +123,9 @@ def day_title(d, now) -> str:
     return f"{label} {d.strftime('%d.%m.%Y')}"
 
 
-# ============================= FETCHING (Playwright) =============================
+# ============================= FETCHING (Playwright network interception) =============================
 async def start_browser():
-    """Starts the Playwright browser if not already running."""
+    """Start the Playwright browser if not already running."""
     global playwright, browser
     if browser:
         return
@@ -137,12 +137,14 @@ async def start_browser():
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
-        ]
+            "--single-process",
+            "--no-zygote",
+        ],
     )
 
 
 async def stop_browser():
-    """Stops the Playwright browser."""
+    """Close the Playwright browser."""
     global playwright, browser
     try:
         if browser:
@@ -154,51 +156,66 @@ async def stop_browser():
     playwright = browser = None
 
 
+FACT_REGEX = re.compile(r"DisconSchedule\.fact\s*=\s*({.*?})\s*;", re.DOTALL)
+
+
 async def fetch_fact_via_playwright() -> dict:
     """
-    Fetches the DisconSchedule.fact object directly from the page's JavaScript.
-    This is the same data source the website's UI uses.
+    Load the DTEK shutdowns page in a real browser and capture the
+    DisconSchedule.fact object as it is loaded via a network response.
     """
     await start_browser()
     page = await browser.new_page()
+    captured = {"fact": None}
+
+    async def handle_response(response):
+        if captured["fact"] is not None:
+            return
+        url = response.url
+        # Only inspect likely candidates
+        if not (".js" in url or "shutdown" in url or "discon" in url or "schedule" in url):
+            return
+        try:
+            text = await response.text()
+        except Exception:
+            return
+        if "DisconSchedule" not in text or "fact" not in text:
+            return
+        m = FACT_REGEX.search(text)
+        if m:
+            try:
+                captured["fact"] = json.loads(m.group(1))
+                logging.info("✅ Intercepted DisconSchedule.fact from %s", url)
+            except Exception as e:
+                logging.warning("Failed to parse intercepted JSON: %s", e)
+
+    page.on("response", handle_response)
+
     try:
         await page.goto(SITE_URL, wait_until="domcontentloaded", timeout=60000)
 
-        # Wait for the DisconSchedule.fact object to be present in the page
-        # We use a generous timeout because the site can be slow
-        await page.wait_for_function(
-            "() => window.DisconSchedule && window.DisconSchedule.fact",
-            timeout=60000
+        # Wait for the data script (which is loaded on-demand by the page)
+        for _ in range(60):
+            if captured["fact"] is not None:
+                return captured["fact"]
+            await asyncio.sleep(1)
+
+        # Fallback: try to grab from page context directly
+        try:
+            fact = await page.evaluate(
+                "() => (window.DisconSchedule && window.DisconSchedule.fact) || null"
+            )
+            if fact:
+                logging.info("✅ Got DisconSchedule.fact from page window object")
+                return fact
+        except Exception:
+            pass
+
+        raise RuntimeError(
+            "Could not intercept DisconSchedule.fact from any network response or page context."
         )
-
-        # Extract the fact object using page.evaluate
-        fact = await page.evaluate("() => window.DisconSchedule.fact")
-        return fact
     finally:
         await page.close()
-
-
-async def fetch_fact_from_html() -> dict:
-    """
-    An alternative method: fetches the entire HTML and uses regex to find
-    the DisconSchedule.fact object embedded in a script tag.
-    This is a fallback if page.evaluate fails.
-    """
-    await start_browser()
-    page = await browser.new_page()
-    try:
-        await page.goto(SITE_URL, wait_until="networkidle", timeout=60000)
-        html_content = await page.content()
-    finally:
-        await page.close()
-
-    # Regex to find the fact object in the HTML
-    # This looks for "DisconSchedule.fact = {" and captures the JSON
-    match = re.search(r"DisconSchedule\.fact\s*=\s*({.*?});", html_content, re.DOTALL)
-    if not match:
-        raise RuntimeError("Could not find DisconSchedule.fact in page HTML")
-
-    return json.loads(match.group(1))
 
 
 async def get_snapshot(force=False):
@@ -207,28 +224,30 @@ async def get_snapshot(force=False):
             return _cache["snap"]
 
         try:
-            # Try the direct JavaScript evaluation first
-            try:
-                fact = await fetch_fact_via_playwright()
-            except Exception as e:
-                logging.warning("JavaScript evaluation failed, trying HTML regex: %s", e)
-                fact = await fetch_fact_from_html()
+            fact = await fetch_fact_via_playwright()
 
             if not fact or "data" not in fact:
-                raise RuntimeError("Invalid 'fact' structure obtained from page.")
+                raise RuntimeError("Invalid 'fact' structure obtained from intercepted data.")
 
             schedules = parse_schedules_from_fact(fact)
             if not schedules:
-                raise RuntimeError(f"Group {GROUP} not found in the schedule data. Check your GROUP env variable.")
+                raise RuntimeError(
+                    f"Group {GROUP} not found in schedule data. "
+                    f"Available keys: {list((fact.get('data') or {}).keys())[:3]}"
+                )
 
             snap = {
                 "schedules": schedules,
-                "updated": fact.get("update", "---"),
+                "updated": fact.get("update", fact.get("updateFact", "---")),
                 "attention": DEFAULT_ATTENTION,
             }
             _cache["ts"] = time.monotonic()
             _cache["snap"] = snap
-            logging.info("✅ Snapshot updated. Group %s has %d days of data.", GROUP, len(schedules))
+            logging.info(
+                "✅ Snapshot updated. Group %s has %d days of data.",
+                GROUP,
+                len(schedules),
+            )
             return snap
         except Exception as e:
             if _cache["snap"]:
@@ -298,11 +317,15 @@ def calculate_time_left(schedules: dict) -> str:
     res += ("\n".join(events) + "\n") if events else " ↳ ✨<b>Отключений не планируется</b>\n"
 
     res += "📊 <b>Статистика</b>\n"
-    res += (f" ↳ <b>Сегодня</b>: 🔋 {h_str(today['slots'].count('🟢') / 2)} ч | "
-            f"🪫 {h_str(today['slots'].count('🔴') / 2)} ч\n")
+    res += (
+        f" ↳ <b>Сегодня</b>: 🔋 {h_str(today['slots'].count('🟢') / 2)} ч | "
+        f"🪫 {h_str(today['slots'].count('🔴') / 2)} ч\n"
+    )
     if tomorrow:
-        res += (f" ↳ <b>Завтра</b>: 🔋 {h_str(tomorrow['slots'].count('🟢') / 2)} ч | "
-                f"🪫 {h_str(tomorrow['slots'].count('🔴') / 2)} ч\n")
+        res += (
+            f" ↳ <b>Завтра</b>: 🔋 {h_str(tomorrow['slots'].count('🟢') / 2)} ч | "
+            f"🪫 {h_str(tomorrow['slots'].count('🔴') / 2)} ч\n"
+        )
     return res
 
 
@@ -321,16 +344,21 @@ def render_message(snap: dict, header: str, user_id=None) -> str:
     blocks = []
 
     if today:
-        text = slots_to_text(today['slots'], hour_offset=offset)
+        text = slots_to_text(today["slots"], hour_offset=offset)
         blocks.append(f"⚡{day_title(today['date'], display_now)}⚡\n{text}")
     else:
-        blocks.append(f"⚡на сегодня {today_date.strftime('%d.%m.%Y')}⚡\n⚠️ График на сегодня отсутствует")
+        blocks.append(
+            f"⚡на сегодня {today_date.strftime('%d.%m.%Y')}⚡\n⚠️ График на сегодня отсутствует"
+        )
 
     if tomorrow:
-        text = slots_to_text(tomorrow['slots'], hour_offset=offset)
+        text = slots_to_text(tomorrow["slots"], hour_offset=offset)
         blocks.append(f"⚡{day_title(tomorrow['date'], display_now)}⚡\n{text}")
     else:
-        blocks.append(f"⚡на завтра {tomorrow_date.strftime('%d.%m.%Y')}⚡\n⚠️ График на завтра отсутствует, нужно подождать пока появится")
+        blocks.append(
+            f"⚡на завтра {tomorrow_date.strftime('%d.%m.%Y')}⚡\n"
+            f"⚠️ График на завтра отсутствует, нужно подождать пока появится"
+        )
 
     blocks_str = "\n\n".join(blocks)
 
@@ -353,8 +381,10 @@ async def delete_message_after(message: types.Message, sleep_time: int):
 
 def get_kb():
     return types.ReplyKeyboardMarkup(
-        keyboard=[[types.KeyboardButton(text="⚡ Показать график")],
-                  [types.KeyboardButton(text="🔔 Мониторинг")]],
+        keyboard=[
+            [types.KeyboardButton(text="⚡ Показать график")],
+            [types.KeyboardButton(text="🔔 Мониторинг")],
+        ],
         resize_keyboard=True,
         input_field_placeholder="Выберите действие в меню 👇",
     )
@@ -379,16 +409,24 @@ async def monitoring_task():
                 if changed:
                     logging.info("📢 Schedule changed, notifying users")
                     builder = InlineKeyboardBuilder()
-                    builder.row(types.InlineKeyboardButton(
-                        text="🔹 Информация на сегодня", callback_data="show_att"))
+                    builder.row(
+                        types.InlineKeyboardButton(
+                            text="🔹 Информация на сегодня", callback_data="show_att"
+                        )
+                    )
 
                     for uid in users:
                         try:
                             uid_int = int(uid)
-                            msg = render_message(snap, "🔔 <b>ГРАФИК ИЗМЕНИЛСЯ</b>", user_id=uid_int)
-                            await bot.send_message(uid_int, msg,
-                                                   reply_markup=builder.as_markup(),
-                                                   parse_mode="HTML")
+                            msg = render_message(
+                                snap, "🔔 <b>ГРАФИК ИЗМЕНИЛСЯ</b>", user_id=uid_int
+                            )
+                            await bot.send_message(
+                                uid_int,
+                                msg,
+                                reply_markup=builder.as_markup(),
+                                parse_mode="HTML",
+                            )
                             await asyncio.sleep(0.05)
                         except Exception as e:
                             logging.error("Broadcast to %s failed: %s", uid, e)
@@ -406,8 +444,11 @@ async def start_cmd(m: types.Message):
 @dp.message(F.text.contains("график") | F.text.contains("Показать"))
 async def manual(m: types.Message):
     builder = InlineKeyboardBuilder()
-    builder.row(types.InlineKeyboardButton(
-        text="📢 Уведомление Укрэнерго", callback_data="show_att"))
+    builder.row(
+        types.InlineKeyboardButton(
+            text="📢 Уведомление Укрэнерго", callback_data="show_att"
+        )
+    )
 
     snap = _cache["snap"]
     if not snap:
@@ -415,11 +456,17 @@ async def manual(m: types.Message):
             snap = await get_snapshot()
         except Exception:
             logging.exception("Manual schedule fetch failed for user %s", m.from_user.id)
-            await m.answer("❌ <b>Ошибка:</b> график временно недоступен. Проверьте логи.", parse_mode="HTML")
+            await m.answer(
+                "❌ <b>Ошибка:</b> график временно недоступен. Проверьте логи.",
+                parse_mode="HTML",
+            )
             return
 
-    await m.answer(render_message(snap, "💡<b>ГРАФИК ОТКЛЮЧЕНИЙ</b>", user_id=m.from_user.id),
-                   reply_markup=builder.as_markup(), parse_mode="HTML")
+    await m.answer(
+        render_message(snap, "💡<b>ГРАФИК ОТКЛЮЧЕНИЙ</b>", user_id=m.from_user.id),
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data == "show_att")
@@ -427,12 +474,17 @@ async def callback_att(call: types.CallbackQuery):
     snap = _cache["snap"]
     text = snap["attention"] if snap else "Информация отсутствует."
     info_msg = await call.message.answer(
-        f"📢 <b>Уведомление Укрэнерго:</b>\n\n{html.escape(text)}", parse_mode="HTML")
+        f"📢 <b>Уведомление Укрэнерго:</b>\n\n{html.escape(text)}", parse_mode="HTML"
+    )
     await call.answer()
     asyncio.create_task(delete_message_after(info_msg, 120))
 
 
-@dp.message(F.text.contains("мониторинг") | F.text.contains("Мониторинг") | F.text.contains("🔔"))
+@dp.message(
+    F.text.contains("мониторинг")
+    | F.text.contains("Мониторинг")
+    | F.text.contains("🔔")
+)
 async def toggle(m: types.Message):
     uid = str(m.from_user.id)
     if await rcall(redis_client.sismember, "monitoring_users", uid):
@@ -445,12 +497,15 @@ async def toggle(m: types.Message):
 
 @dp.message(F.text)
 async def default_handler(m: types.Message):
-    await m.answer("Пожалуйста, выберите действие из меню ниже:", reply_markup=get_kb())
+    await m.answer(
+        "Пожалуйста, выберите действие из меню ниже:", reply_markup=get_kb()
+    )
 
 
 # ============================= WEB SERVER FOR UPTIMEROBOT =============================
 async def handle_ping(request):
     return web.Response(text="Bot is alive and running!")
+
 
 async def start_web_server():
     app = web.Application()
@@ -477,7 +532,7 @@ async def main():
     background = [
         asyncio.create_task(warm_up()),
         asyncio.create_task(monitoring_task()),
-        asyncio.create_task(start_web_server())
+        asyncio.create_task(start_web_server()),
     ]
     try:
         await dp.start_polling(bot)
