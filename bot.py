@@ -1,10 +1,12 @@
 """
-DTEK Kyiv-region outage bot - dtek-blackout-client version.
+DTEK Kyiv-region outage bot - Playwright HTML parsing version.
 """
 import asyncio
 import html
+import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -15,9 +17,7 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
-
-# DTEK client - handles CSRF/session automatically
-from dtek_client import DtekClient
+from playwright.async_api import async_playwright
 
 load_dotenv()
 
@@ -29,11 +29,7 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", 17778))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")
 
 GROUP = os.getenv("GROUP", "GPV4.1")
-
-# REQUIRED: Set these in your .env file for your specific address
-CITY = os.getenv("CITY")
-STREET = os.getenv("STREET")
-HOUSE = os.getenv("HOUSE")
+SITE_URL = "https://www.dtek-krem.com.ua/ua/shutdowns"
 
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 300))
 CACHE_TTL = 90
@@ -71,6 +67,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 fetch_lock = asyncio.Lock()
 _cache = {"ts": 0.0, "snap": None}
 
+# Playwright browser instance (reused across requests)
+playwright = None
+browser = None
+
 
 def now_kyiv():
     return datetime.now(TZ)
@@ -85,21 +85,36 @@ async def rcall(fn, *args, **kwargs):
 
 
 # ============================= PARSING HELPERS =============================
-def slots_to_text(slots: list, hour_offset: int = 0) -> str:
-    """Your existing rendering function - unchanged."""
-    def fmt(i):
-        slot_index = (i + hour_offset * 2) % 48
-        m = slot_index * 30
-        return f"{(m // 60) % 24:02d}:{m % 60:02d}"
+def day_to_slots(day: dict) -> list:
+    """48 slots per day (30 min each)."""
+    slots = []
+    for h in range(1, 25):
+        v = day.get(str(h), "yes")
+        # "first"  = off 1st half-hour only
+        # "second" = off 2nd half-hour only
+        # "no"     = off whole hour
+        slots.append("🔴" if v in ("no", "first") else "🟢")
+        slots.append("🔴" if v in ("no", "second") else "🟢")
+    return slots
 
-    lines, start = [], 0
-    for i in range(1, 49):
-        if i == 48 or slots[i] != slots[start]:
-            if slots[start] == "🔴":
-                end = fmt(48) if i == 48 else fmt(i)
-                lines.append(f"🔴{fmt(start)} — {end}🔴")
-            start = i
-    return "\n".join(lines) or "🟢 Отключений нет"
+
+def parse_schedules_from_fact(fact: dict) -> dict:
+    """Parses the 'fact' object to extract schedules for the configured GROUP."""
+    result = {}
+    data_block = fact.get("data") or {}
+    for ts, groups in data_block.items():
+        day = groups.get(GROUP)
+        if not day:
+            if not result:
+                logging.debug("Available groups in first timestamp: %s", list(groups.keys())[:5])
+            continue
+        slots = day_to_slots(day)
+        result[int(ts)] = {
+            "date": datetime.fromtimestamp(int(ts), TZ).date(),
+            "slots": slots,
+            "sig": "".join(slots),
+        }
+    return dict(sorted(result.items()))
 
 
 def day_title(d, now) -> str:
@@ -108,81 +123,82 @@ def day_title(d, now) -> str:
     return f"{label} {d.strftime('%d.%m.%Y')}"
 
 
-# ============================= FETCHING =============================
-def _convert_slot_map_to_list(slot_map: dict) -> list:
+# ============================= FETCHING (Playwright) =============================
+async def start_browser():
+    """Starts the Playwright browser if not already running."""
+    global playwright, browser
+    if browser:
+        return
+    playwright = await async_playwright().start()
+    browser = await playwright.chromium.launch(
+        headless=True,
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ]
+    )
+
+
+async def stop_browser():
+    """Stops the Playwright browser."""
+    global playwright, browser
+    try:
+        if browser:
+            await browser.close()
+        if playwright:
+            await playwright.stop()
+    except Exception:
+        pass
+    playwright = browser = None
+
+
+async def fetch_fact_via_playwright() -> dict:
     """
-    Converts the library's {time_string: SlotStatus} dict to a 48-item
-    list of 🔴/🟢 emojis, sorted by time.
-
-    The library returns keys like '00:00', '00:30', ..., '23:30'.
-    We sort them and map each SlotStatus to an emoji.
-    A slot is considered OFF (🔴) if it is not a plain YES.
+    Fetches the DisconSchedule.fact object directly from the page's JavaScript.
+    This is the same data source the website's UI uses.
     """
-    if not slot_map:
-        return ["🟢"] * 48
+    await start_browser()
+    page = await browser.new_page()
+    try:
+        await page.goto(SITE_URL, wait_until="domcontentloaded", timeout=60000)
 
-    sorted_times = sorted(slot_map.keys())
-    slots = []
-    for time_str in sorted_times:
-        status = slot_map[time_str]
-        # SlotStatus enum: YES = power on; anything else = outage
-        slots.append("🟢" if status.name == "YES" else "🔴")
-
-    # Ensure we always have exactly 48 slots
-    while len(slots) < 48:
-        slots.append("🟢")
-    return slots[:48]
-
-
-async def fetch_schedules_from_dtek() -> dict:
-    """
-    Fetches today's and tomorrow's schedule using dtek-blackout-client.
-    The library handles CSRF tokens and session management automatically.
-    Returns a dict in the same shape your rendering functions expect.
-    """
-    if not all([CITY, STREET, HOUSE]):
-        raise RuntimeError("CITY, STREET, and HOUSE must be set in your .env file.")
-
-    # Library manages CSRF and session internally (aiohttp-based)
-    async with DtekClient("krem") as client:
-        # Fetch the full response once to avoid duplicate requests
-        response = await client.get_home_num(CITY, STREET)
-
-        # Get today's and tomorrow's confirmed schedules
-        today_map = await client.get_today_schedule(
-            CITY, STREET, HOUSE, response=response
+        # Wait for the DisconSchedule.fact object to be present in the page
+        # We use a generous timeout because the site can be slow
+        await page.wait_for_function(
+            "() => window.DisconSchedule && window.DisconSchedule.fact",
+            timeout=60000
         )
-        tomorrow_map = await client.get_tomorrow_schedule(
-            CITY, STREET, HOUSE, response=response
-        )
 
-    today_date = now_kyiv().date()
-    tomorrow_date = today_date + timedelta(days=1)
+        # Extract the fact object using page.evaluate
+        fact = await page.evaluate("() => window.DisconSchedule.fact")
+        return fact
+    finally:
+        await page.close()
 
-    schedules = {}
 
-    if today_map:
-        slots = _convert_slot_map_to_list(today_map)
-        ts = int(datetime.combine(today_date, datetime.min.time(), tzinfo=TZ).timestamp())
-        schedules[ts] = {
-            "date": today_date,
-            "slots": slots,
-            "sig": "".join(slots),
-        }
+async def fetch_fact_from_html() -> dict:
+    """
+    An alternative method: fetches the entire HTML and uses regex to find
+    the DisconSchedule.fact object embedded in a script tag.
+    This is a fallback if page.evaluate fails.
+    """
+    await start_browser()
+    page = await browser.new_page()
+    try:
+        await page.goto(SITE_URL, wait_until="networkidle", timeout=60000)
+        html_content = await page.content()
+    finally:
+        await page.close()
 
-    if tomorrow_map:
-        slots = _convert_slot_map_to_list(tomorrow_map)
-        ts = int(datetime.combine(tomorrow_date, datetime.min.time(), tzinfo=TZ).timestamp())
-        schedules[ts] = {
-            "date": tomorrow_date,
-            "slots": slots,
-            "sig": "".join(slots),
-        }
+    # Regex to find the fact object in the HTML
+    # This looks for "DisconSchedule.fact = {" and captures the JSON
+    match = re.search(r"DisconSchedule\.fact\s*=\s*({.*?});", html_content, re.DOTALL)
+    if not match:
+        raise RuntimeError("Could not find DisconSchedule.fact in page HTML")
 
-    if not schedules:
-        raise RuntimeError("No schedule data returned for the configured address.")
-
-    return dict(sorted(schedules.items()))
+    return json.loads(match.group(1))
 
 
 async def get_snapshot(force=False):
@@ -191,16 +207,28 @@ async def get_snapshot(force=False):
             return _cache["snap"]
 
         try:
-            schedules = await fetch_schedules_from_dtek()
+            # Try the direct JavaScript evaluation first
+            try:
+                fact = await fetch_fact_via_playwright()
+            except Exception as e:
+                logging.warning("JavaScript evaluation failed, trying HTML regex: %s", e)
+                fact = await fetch_fact_from_html()
+
+            if not fact or "data" not in fact:
+                raise RuntimeError("Invalid 'fact' structure obtained from page.")
+
+            schedules = parse_schedules_from_fact(fact)
+            if not schedules:
+                raise RuntimeError(f"Group {GROUP} not found in the schedule data. Check your GROUP env variable.")
 
             snap = {
                 "schedules": schedules,
-                "updated": now_kyiv().strftime("%d.%m.%Y %H:%M"),
+                "updated": fact.get("update", "---"),
                 "attention": DEFAULT_ATTENTION,
             }
             _cache["ts"] = time.monotonic()
             _cache["snap"] = snap
-            logging.info("✅ Snapshot updated. %d days of data.", len(schedules))
+            logging.info("✅ Snapshot updated. Group %s has %d days of data.", GROUP, len(schedules))
             return snap
         except Exception as e:
             if _cache["snap"]:
@@ -222,6 +250,22 @@ def format_time(h, m):
     if m == 0:
         return f"{h}ч"
     return f"{h}ч {m} мин"
+
+
+def slots_to_text(slots: list, hour_offset: int = 0) -> str:
+    def fmt(i):
+        slot_index = (i + hour_offset * 2) % 48
+        m = slot_index * 30
+        return f"{(m // 60) % 24:02d}:{m % 60:02d}"
+
+    lines, start = [], 0
+    for i in range(1, 49):
+        if i == 48 or slots[i] != slots[start]:
+            if slots[start] == "🔴":
+                end = fmt(48) if i == 48 else fmt(i)
+                lines.append(f"🔴{fmt(start)} — {end}🔴")
+            start = i
+    return "\n".join(lines) or "🟢 Отключений нет"
 
 
 def calculate_time_left(schedules: dict) -> str:
@@ -298,7 +342,7 @@ def render_message(snap: dict, header: str, user_id=None) -> str:
     )
 
 
-# ============================= UI =============================
+# ============================= UI HELPERS =============================
 async def delete_message_after(message: types.Message, sleep_time: int):
     await asyncio.sleep(sleep_time)
     try:
@@ -404,7 +448,7 @@ async def default_handler(m: types.Message):
     await m.answer("Пожалуйста, выберите действие из меню ниже:", reply_markup=get_kb())
 
 
-# ============================= WEB SERVER =============================
+# ============================= WEB SERVER FOR UPTIMEROBOT =============================
 async def handle_ping(request):
     return web.Response(text="Bot is alive and running!")
 
@@ -440,6 +484,7 @@ async def main():
     finally:
         for t in background:
             t.cancel()
+        await stop_browser()
 
 
 if __name__ == "__main__":
